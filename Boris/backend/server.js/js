@@ -1,0 +1,162 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cors = require('cors');
+require('dotenv').config();
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: '*' } });
+
+app.use(cors());
+app.use(express.json());
+
+// Connexion MongoDB
+mongoose.connect(process.env.MONGO_URI || 'mongodb://localhost:27017/monchat');
+
+// ---- SCHEMA USER ----
+const UserSchema = new mongoose.Schema({
+  pseudo: { type: String, required: true, unique: true },
+  email: { type: String, required: true, unique: true },
+  motdepasse: { type: String, required: true },
+  ipInscription: { type: String, default: '' },
+  ips: [String],        // historique des IPs
+  dernierLogin: Date,
+  estAdmin: { type: Boolean, default: false },
+  dateCreation: { type: Date, default: Date.now },
+});
+const User = mongoose.model('User', UserSchema);
+
+// ---- SCHEMA MESSAGE ----
+const MessageSchema = new mongoose.Schema({
+  auteur: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  pseudo: String,
+  contenu: String,
+  salon: { type: String, default: 'general' },
+  date: { type: Date, default: Date.now },
+});
+const Message = mongoose.model('Message', MessageSchema);
+
+// ---- MIDDLEWARE AUTH ----
+const authMiddleware = (req, res, next) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ erreur: 'Token requis' });
+  try {
+    req.user = jwt.verify(token, process.env.JWT_SECRET || 'secret_key');
+    next();
+  } catch { res.status(401).json({ erreur: 'Token invalide' }); }
+};
+
+const adminMiddleware = async (req, res, next) => {
+  const user = await User.findById(req.user.id);
+  if (!user?.estAdmin) return res.status(403).json({ erreur: 'Accès admin refusé' });
+  req.userData = user;
+  next();
+};
+
+// ---- ROUTES AUTH ----
+app.post('/api/inscription', async (req, res) => {
+  try {
+    const { pseudo, email, motdepasse } = req.body;
+    const existant = await User.findOne({ $or: [{ email }, { pseudo }] });
+    if (existant) return res.status(400).json({ erreur: 'Email ou pseudo déjà utilisé' });
+
+    const hash = await bcrypt.hash(motdepasse, 10);
+    const ip = req.ip || req.connection?.remoteAddress || 'inconnue';
+    const user = await User.create({
+      pseudo, email, motdepasse: hash,
+      ipInscription: ip, ips: [ip],
+    });
+
+    const token = jwt.sign({ id: user._id, pseudo: user.pseudo },
+      process.env.JWT_SECRET || 'secret_key', { expiresIn: '30d' });
+
+    res.json({ token, user: { id: user._id, pseudo, email, estAdmin: false } });
+  } catch (e) { res.status(500).json({ erreur: e.message }); }
+});
+
+app.post('/api/connexion', async (req, res) => {
+  try {
+    const { email, motdepasse } = req.body;
+    const user = await User.findOne({ email });
+    if (!user) return res.status(400).json({ erreur: 'Email ou mot de passe incorrect' });
+
+    const match = await bcrypt.compare(motdepasse, user.motdepasse);
+    if (!match) return res.status(400).json({ erreur: 'Email ou mot de passe incorrect' });
+
+    const ip = req.ip || req.connection?.remoteAddress || 'inconnue';
+    if (!user.ips.includes(ip)) user.ips.push(ip);
+    user.dernierLogin = new Date();
+    await user.save();
+
+    const token = jwt.sign({ id: user._id, pseudo: user.pseudo },
+      process.env.JWT_SECRET || 'secret_key', { expiresIn: '30d' });
+
+    res.json({ token, user: { id: user._id, pseudo: user.pseudo, email, estAdmin: user.estAdmin } });
+  } catch (e) { res.status(500).json({ erreur: e.message }); }
+});
+
+// Vérifier token (pour reconnexion automatique)
+app.get('/api/verifier-token', authMiddleware, async (req, res) => {
+  const user = await User.findById(req.user.id).select('-motdepasse');
+  if (!user) return res.status(404).json({ erreur: 'Utilisateur introuvable' });
+  res.json({ user: { id: user._id, pseudo: user.pseudo, email: user.email, estAdmin: user.estAdmin } });
+});
+
+// ---- ROUTES ADMIN ----
+app.get('/api/admin/utilisateurs', authMiddleware, adminMiddleware, async (req, res) => {
+  const users = await User.find().select('-motdepasse').sort({ dateCreation: -1 });
+  res.json(users);
+});
+
+app.post('/api/admin/supprimer-utilisateur/:id', authMiddleware, adminMiddleware, async (req, res) => {
+  await User.findByIdAndDelete(req.params.id);
+  await Message.deleteMany({ auteur: req.params.id });
+  res.json({ succes: true });
+});
+
+app.delete('/api/admin/messages/:id', authMiddleware, adminMiddleware, async (req, res) => {
+  await Message.findByIdAndDelete(req.params.id);
+  res.json({ succes: true });
+});
+
+// ---- ROUTES MESSAGES ----
+app.get('/api/messages/:salon', authMiddleware, async (req, res) => {
+  const messages = await Message.find({ salon: req.params.salon }).sort({ date: 1 }).limit(100);
+  res.json(messages);
+});
+
+// ---- SOCKET.IO (temps réel) ----
+const onlineUsers = {};
+
+io.on('connection', (socket) => {
+  console.log('Utilisateur connecté:', socket.id);
+
+  socket.on('rejoindre-salon', (salon) => {
+    socket.join(salon);
+  });
+
+  socket.on('message', async (data) => {
+    try {
+      const decoded = jwt.verify(data.token, process.env.JWT_SECRET || 'secret_key');
+      const msg = await Message.create({
+        auteur: decoded.id, pseudo: decoded.pseudo,
+        contenu: data.contenu, salon: data.salon,
+      });
+      io.to(data.salon).emit('nouveau-message', {
+        _id: msg._id, pseudo: decoded.pseudo,
+        contenu: data.contenu, salon: data.salon, date: msg.date,
+      });
+    } catch (e) { socket.emit('erreur', 'Token invalide'); }
+  });
+
+  socket.on('set-pseudo', (pseudo) => { onlineUsers[socket.id] = pseudo; });
+
+  socket.on('disconnect', () => { delete onlineUsers[socket.id]; });
+});
+
+const PORT = process.env.PORT || 3001;
+server.listen(PORT, () => console.log(`Serveur lancé sur le port ${PORT}`));
